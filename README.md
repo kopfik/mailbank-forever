@@ -12,7 +12,7 @@ Mail Bank is a World of Warcraft addon for the Forever client. When you open a m
 
 **Project status:** Early version, before 0.1. It is used daily by the author and a few guild mates.
 
-**Transparency:** Mail Bank is written entirely by AI. All of the code and this documentation were produced by an AI coding assistant (Claude). The maintainer is not a programmer and did not write any of it by hand. His part was deciding what the addon should do, testing every change in the game and reporting what was wrong. The code is one Lua file, kept readable and commented so that anyone can check it.
+**Transparency:** Mail Bank is written entirely by AI. The original addon and documentation were produced with Claude. The grouped inbox and coin collection update was developed with Codex. The maintainer is not a programmer and did not write any of it by hand. His part was deciding what the addon should do, testing every change in the game and reporting what was wrong. The code is one Lua file, kept readable and commented so that anyone can check it.
 
 **Credits:** The expiry marks, the sender in the tooltip, the money total and the grey C.O.D. / GM items follow the Bankbox addon by Siz.
 
@@ -43,13 +43,8 @@ Mail Bank is a World of Warcraft addon for the Forever client. When you open a m
 2. Next to the mailbox, the **Mail Bank** window opens. It shows every item from all your mails at once.
 3. **Left click** an item: that stack goes into your bags.
 4. **Right click** an item: every stack of that item from all mails goes into your bags, one after another.
-
-That is it. There is nothing to set up.
-
-What Mail Bank is **not**:
-
-- Not a "take everything" button. It takes only what you click.
-- It does not take money from mails. Use the game's inbox for that.
+5. Choose **Category** to browse collapsible item groups, or **Mail** for one grid with similar items side by side.
+6. Click **Collect coins** to take money from eligible letters in the current inbox. You can leave every attached item in the mail.
 
 ## Install
 
@@ -73,11 +68,13 @@ Items only **move into your bags**. Nothing is used, equipped or sold.
 
 ## What you see in the window
 
-- **The grid** holds every item from every mail. It starts 8 wide, grows up to 12 rows, then gets wider (up to 16), then it scrolls.
-- **Items keep their places** while the window is open. A taken item leaves an empty place, so the next item is not suddenly under your mouse. Everything is put in order again the next time you open the mailbox.
-- **A red frame** around an item: its mail runs out in less than 10 days. **A countdown** on it (`2d`, `5h`): less than 3 days. When a mail runs out, the game sends it back or deletes it, so take these first.
+- **Category** sorts stacks into sections such as Cloth and Gear. Click a heading to fold it. The addon remembers your view and folded sections.
+- **Mail** puts attachments from all letters into one sorted grid. For example, two stacks of Blood Shards sit together even if Wool Cloth was mailed between them. Each stack keeps its own click target. Letters without attachments appear below the grid.
+- **Item tiles** use each item's original artwork with a light crop, a thin quality border and a stack count. Hover a tile for the item details and sender.
+- **Expiring mail** gets a red outline and a countdown when three days or less remain. A folded category still shows how many stacks are close to expiry.
+- **Moving and scrolling.** Drag the Mail Bank title to move the window. It remembers separate positions at and away from a mailbox. A scrollbar appears inside the panel when the items need more room.
 - **Grey items** come from cash-on-delivery (C.O.D.) or GM mails. They cannot be taken here, see [below](#it-never-pays-and-never-deletes).
-- **The money total** at the bottom is the money waiting in your mails (not counting C.O.D.).
+- **The money total** at the bottom is the amount available to collect from eligible letters.
 - **The Mail Bank tab** under the mailbox shows and hides the window. The choice is remembered, so if you hide it, it stays hidden next time too.
 
 ## Search
@@ -89,7 +86,7 @@ The search box looks in an item's **name**, its **type** and the **whole text of
 - `use:` (everything with a "Use:" effect)
 - `bind on equip`
 
-Every word you type must be found. Items that do not match are dimmed, but stay where they are.
+Every word you type must match. Category view dims nonmatching stacks in place. Mail view filters the grid and also searches letter subjects and senders when available.
 
 ## Your other characters' mail
 
@@ -106,7 +103,7 @@ Mail Bank is careful with your mail:
 
 - It **never pays for anything**. Items from C.O.D. mails are shown grey and a click on them does nothing. To pay for one, open the mail in the game's inbox.
 - Items from **GM mails** are grey too. Open those in the game's inbox.
-- It **never takes money** from mails.
+- **Collect coins** takes money one letter at a time at your own open mailbox. It skips C.O.D. and GM mail, leaves attachments in place, and stops if a request fails or times out. The button is disabled in saved inboxes.
 - It **never deletes or returns** a mail. A mail disappears only when you have taken everything out of it, and that is done by the game itself, as always.
 
 ## Chat commands

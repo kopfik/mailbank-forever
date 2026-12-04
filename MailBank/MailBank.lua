@@ -9,14 +9,15 @@
 -- so a click never pays anything.
 -- The window grows with the number of items: 8 wide and up to 12 rows, then wider (up to 16),
 -- then it scrolls.
--- While the window is open the items keep their places: a taken item leaves an empty place.
--- They are put in order again the next time the window opens.
+-- Stacks are grouped by item type and sorted by name. Taking a stack leaves its
+-- place open within the section until the next arrangement. Collect coins takes
+-- money from eligible letters, including letters with items still attached.
 -- OTHER CHARACTERS. Every time a character looks into its mailbox, the items are remembered.
 -- The drop-down in the window's header shows the remembered inbox of another character
 -- (view only - as it was when that character last opened its mailbox).
 -- AWAY FROM A MAILBOX. /mailbank (or the Mail Bank button in Baganator's bag window) opens the window
 -- anywhere; it then shows your inbox as it was when you last opened a mailbox (view only).
--- There the window can be dragged (the place is remembered) and Escape closes it.
+-- Drag the title bar to move the window. Mailbox and away positions are remembered separately.
 -- /mailbank forget    forgets the remembered inbox of the character chosen in the drop-down
 -- /mailbank size 42   sets the icon size (default 42, same as Baganator here)
 --
@@ -27,14 +28,18 @@ local COLS_MIN, COLS_MAX = 8, 16   -- items per row: starts at 8, widens up to 1
 local ROWS_MIN, ROWS_MAX = 4, 12   -- rows shown: at least 4, at most 12 (more = scrolling)
 local DEFAULT_SIZE = 42            -- item button size; /mailbank size N changes it
 local SIZE, GAP = DEFAULT_SIZE, 4
-local EXPIRY_FRAME_DAYS = 10       -- red frame around items of mails that expire sooner than this
-local EXPIRY_TEXT_DAYS = 3         -- ... and a countdown on the item when sooner than this
+local EXPIRY_DAYS = 3              -- outline and countdown during the last 72 hours
 local MAX_ATTACH = ATTACHMENTS_MAX_RECEIVE or 16
 
 local slots = {}     -- every item in the inbox, see Scan()
 local cells = {}     -- what each place of the grid shows: an entry of "slots", or false = empty place
 local cellCount = 0  -- how many places were filled when the grid was last put in order
-local gridCols, gridRows = COLS_MIN, ROWS_MIN
+local gridCols = COLS_MIN
+local sections, headings, slotGlyphs, mailOrder = {}, {}, {}, {}
+local letters = {}   -- inbox order, including letters without attachments
+local legacySnapshot = false
+local missingInfo = {}
+local coinRun, coinStatus
 local totalMoney = 0 -- money in the inbox (C.O.D. mails not counted)
 local buttons = {}
 local filter = ""
@@ -47,8 +52,10 @@ local atMailbox = false   -- the mailbox is open (only then can items be taken)
 local inboxLoaded = false -- the game has sent the inbox since the mailbox was opened (before that it may be empty)
 
 local function DaysText(days)
+	if days <= 0 then return "0m" end
 	if days >= 1 then return math.floor(days) .. "d" end
-	return math.max(1, math.floor(days * 24)) .. "h"
+	if days >= 1/24 then return math.floor(days * 24) .. "h" end
+	return math.max(1, math.floor(days * 1440)) .. "m"
 end
 
 local function AgeText(seconds)
@@ -70,131 +77,268 @@ local function MyDetails()
 		faction = UnitFactionGroup("player"), ruleset = ruleset }
 end
 
--- how a character is written in the drop-down: race icon and name in its class colour, without the realm.
--- long = also the ruleset and the faction emblem (in the list)
-local RACE_ATLAS = { scourge = "undead", zandalaritroll = "zandalari", highmountaintauren = "highmountain",
-	lightforgeddraenei = "lightforged", earthendwarf = "earthen", harronir = "haranir" }
+-- Character names use class colours, with ruleset and faction in the picker.
 local function CharLabel(name, long)
 	local d = (name == charKey) and MyDetails() or MailBankDB.chars[name] or {}
 	local text = name:match("^[^-]+") or name
 	local color = d.class and (CUSTOM_CLASS_COLORS or RAID_CLASS_COLORS)[d.class]
 	if color and color.colorStr then text = "|c" .. color.colorStr .. text .. "|r" end
-	if d.race then
-		local race = d.race:lower()
-		local sex = (d.sex == 3 and "female") or (d.sex == 2 and "male") or "unknown"
-		text = "|A:raceicon-" .. (RACE_ATLAS[race] or race) .. "-" .. sex .. ":13:13|a " .. text
-	end
 	if long then
 		if d.ruleset then text = text .. "  |cffbfbfbf" .. d.ruleset .. "|r" end
-		if d.faction == "Horde" then
-			text = text .. " |A:charcreatetest-logo-horde:16:14|a"
-		elseif d.faction == "Alliance" then
-			text = text .. " |A:charcreatetest-logo-alliance:16:14|a"
-		end
+		if d.faction then text = text .. "  |cffbfbfbf" .. d.faction .. "|r" end
 	end
 	return text
 end
 
 local function MoneyText(copper)
-	if GetMoneyString then return GetMoneyString(copper, true) end
-	return GetCoinTextureString(copper)
+	local gold = math.floor(copper / 10000)
+	local silver = math.floor(copper / 100) % 100
+	local parts = {}
+	if gold > 0 then parts[#parts + 1] = "|cffe9c47c" .. gold .. "g|r" end
+	if silver > 0 then parts[#parts + 1] = "|cffc7d2db" .. silver .. "s|r" end
+	if copper % 100 > 0 or #parts == 0 then parts[#parts + 1] = "|cffd49b72" .. (copper % 100) .. "c|r" end
+	return table.concat(parts, " ")
 end
 
 ---------------------------------------------------------------------------
 -- WINDOW
 ---------------------------------------------------------------------------
-local window = CreateFrame("Frame", "MailBankWindow", UIParent, "ButtonFrameTemplate")
+local window = CreateFrame("Frame", "MailBankWindow", UIParent)
 window:Hide()
 window:SetToplevel(true)
 window:EnableMouse(true)
-if ButtonFrameTemplate_HideButtonBar then ButtonFrameTemplate_HideButtonBar(window) end
-if window.SetTitle then
-	window:SetTitle("Mail Bank")
-elseif MailBankWindowTitleText then
-	MailBankWindowTitleText:SetText("Mail Bank")
-end
-local portrait = (window.PortraitContainer and window.PortraitContainer.portrait) or window.portrait
-if window.SetPortraitToAsset then
-	window:SetPortraitToAsset("Interface\\MailFrame\\Mail-Icon") -- same icon as the Inbox window
-elseif portrait and SetPortraitToTexture then
-	SetPortraitToTexture(portrait, "Interface\\MailFrame\\Mail-Icon")
-end
-if window.Inset then
-	window.Inset:ClearAllPoints()
-	window.Inset:SetPoint("TOPLEFT", 4, -60)
-	window.Inset:SetPoint("BOTTOMRIGHT", -6, 26)
+
+local function PanelFill(parent, layer, r, g, b, a)
+	local texture = parent:CreateTexture(nil, layer)
+	texture:SetColorTexture(r, g, b, a or 1)
+	return texture
 end
 
--- header: whose inbox is shown (left) and the search box (right)
-local charDropDown = CreateFrame("Frame", "MailBankCharDropDown", window, "UIDropDownMenuTemplate")
-charDropDown:SetPoint("TOPLEFT", 48, -28)
-UIDropDownMenu_SetWidth(charDropDown, 130)
+local function Control(name, parent, caption)
+	local button = CreateFrame("Button", name, parent)
+	button.fill = PanelFill(button, "BACKGROUND", 0, 0, 0, 0.54)
+	button.fill:SetAllPoints()
+	local hover = PanelFill(button, "HIGHLIGHT", 1, 1, 1, 0.12)
+	hover:SetAllPoints()
+	button.label = button:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	button.label:SetPoint("CENTER")
+	button.label:SetText(caption)
+	return button
+end
 
-local search = CreateFrame("EditBox", "MailBankSearch", window, "SearchBoxTemplate")
-search:SetSize(150, 20)
-search:SetPoint("TOPRIGHT", -14, -34)
+-- Original pictograms share one power-of-two atlas; inset UVs prevent edge bleed.
+local function Glyph(texture, index)
+	local x, y = index % 8 * 64, math.floor(index / 8) * 64
+	texture:SetTexture("Interface\\AddOns\\MailBank\\MailBankGlyphs")
+	texture:SetTexCoord((x + 1) / 512, (x + 63) / 512, (y + 1) / 256, (y + 63) / 256)
+end
+
+local function ControlGlyph(button, index, size)
+	local icon = button:CreateTexture(nil, "ARTWORK")
+	icon:SetSize(size, size)
+	icon:SetPoint("CENTER")
+	Glyph(icon, index)
+	return icon
+end
+
+local background = PanelFill(window, "BACKGROUND", 0, 0, 0, 0.69)
+background:SetAllPoints()
+local header = PanelFill(window, "BORDER", 0, 0, 0, 0.30)
+header:SetPoint("TOPLEFT")
+header:SetPoint("TOPRIGHT")
+header:SetHeight(77)
+local accent = PanelFill(window, "ARTWORK", 0.36, 0.74, 0.66)
+accent:SetPoint("TOPLEFT")
+accent:SetPoint("TOPRIGHT")
+accent:SetHeight(2)
+local title = window:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+title:SetPoint("TOPLEFT", 16, -13)
+title:SetTextColor(0.94, 0.96, 0.93)
+title:SetText("Mail Bank")
+local close = Control("MailBankClose", window, "")
+close:SetSize(24, 23)
+close:SetPoint("TOPRIGHT", -10, -10)
+ControlGlyph(close, 25, 16)
+close:SetScript("OnClick", function()
+	if atMailbox then MailBankDB.closed = true end
+	window:Hide()
+end)
+
+local modeButtons = {}
+for i, mode in ipairs({ "category", "mail" }) do
+	local b = Control(i == 1 and "MailBankCategoryView" or "MailBankMailView", window, i == 1 and "Category" or "Mail")
+	b:SetSize(i == 1 and 72 or 48, 23)
+	b:SetPoint("TOPRIGHT", i == 1 and -90 or -40, -10)
+	modeButtons[mode] = b
+end
+
+local charDropDown = Control("MailBankCharDropDown", window, "")
+charDropDown:SetSize(160, 25)
+charDropDown:SetPoint("TOPLEFT", 16, -42)
+charDropDown.label:ClearAllPoints()
+charDropDown.label:SetPoint("LEFT", 9, 0)
+charDropDown.label:SetPoint("RIGHT", -22, 0)
+charDropDown.label:SetJustifyH("LEFT")
+charDropDown.label:SetWordWrap(false)
+local arrow = charDropDown:CreateTexture(nil, "OVERLAY")
+arrow:SetPoint("RIGHT", -5, 0)
+arrow:SetSize(12, 12)
+Glyph(arrow, 26)
+
+local search = CreateFrame("EditBox", "MailBankSearch", window)
+search:SetPoint("TOPLEFT", charDropDown, "TOPRIGHT", 8, 0)
+search:SetPoint("TOPRIGHT", window, "TOPRIGHT", -16, -42)
+search:SetHeight(25)
 search:SetAutoFocus(false)
+search:SetFontObject(GameFontHighlightSmall)
+search:SetTextInsets(9, 23, 0, 0)
+local searchFill = PanelFill(search, "BACKGROUND", 0, 0, 0, 0.54)
+searchFill:SetAllPoints()
+local underline = PanelFill(search, "BORDER", 0.48, 0.64, 0.62, 0.55)
+underline:SetPoint("BOTTOMLEFT")
+underline:SetPoint("BOTTOMRIGHT")
+underline:SetHeight(1)
+local hint = search:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
+hint:SetPoint("LEFT", 9, 0)
+hint:SetText("Search")
+local clear = Control("MailBankClearSearch", search, "")
+ControlGlyph(clear, 25, 12)
+clear:SetSize(20, 21)
+clear:SetPoint("RIGHT", -2, 0)
+clear:Hide()
+clear:SetScript("OnClick", function() search:SetText(""); search:ClearFocus() end)
+search:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+search:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+search:SetScript("OnEditFocusGained", function() underline:SetColorTexture(0.54, 0.84, 0.77, 1) end)
+search:SetScript("OnEditFocusLost", function() underline:SetColorTexture(0.48, 0.64, 0.62, 0.55) end)
 
--- bottom line: number of items and what is going on (left), the money in the inbox (right)
+local footer = PanelFill(window, "BORDER", 0, 0, 0, 0.30)
+footer:SetPoint("BOTTOMLEFT")
+footer:SetPoint("BOTTOMRIGHT")
+footer:SetHeight(63)
 local moneyText = window:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
-moneyText:SetPoint("BOTTOMRIGHT", -14, 8)
-local countText = window:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
-countText:SetPoint("BOTTOMLEFT", 14, 8)
+moneyText:SetPoint("BOTTOMLEFT", 16, 15)
+local countText = window:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+countText:SetPoint("BOTTOMLEFT", 16, 42)
 local statusText = window:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
-statusText:SetPoint("LEFT", countText, "RIGHT", 10, 0)
+statusText:SetPoint("LEFT", countText, "RIGHT", 12, 0)
+statusText:SetPoint("RIGHT", window, "RIGHT", -16, 0)
+statusText:SetJustifyH("RIGHT")
+statusText:SetTextColor(0.72, 0.81, 0.79)
 
-local scroll = CreateFrame("ScrollFrame", "MailBankScroll", window, "UIPanelScrollFrameTemplate")
+local coins = CreateFrame("Button", "MailBankCollectCoins", window)
+coins:SetSize(122, 26)
+coins:SetPoint("BOTTOMRIGHT", -12, 8)
+local coinFill = PanelFill(coins, "BACKGROUND", 0.32, 0.25, 0.12)
+coinFill:SetAllPoints()
+local coinHover = PanelFill(coins, "HIGHLIGHT", 1, 0.86, 0.54, 0.15)
+coinHover:SetAllPoints()
+local coinLabel = coins:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+coinLabel:SetPoint("CENTER")
+coinLabel:SetText("Collect coins")
+coins:SetScript("OnEnter", function(self)
+	GameTooltip:SetOwner(self, "ANCHOR_TOP")
+	GameTooltip:SetText("Collect coins")
+	GameTooltip:AddLine("Collects money from this inbox and leaves attached items in the mail.", 1, 1, 1, true)
+	GameTooltip:Show()
+end)
+coins:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+local scroll = CreateFrame("ScrollFrame", "MailBankScroll", window)
 local content = CreateFrame("Frame", nil, scroll)
 scroll:SetScrollChild(content)
 
--- Sizes the window for a grid of cols x rows; only rowsShown rows are visible (the rest scrolls).
-local function Layout(cols, rows, rowsShown)
-	local scrolling = rows > rowsShown
-	local gridW, gridH = cols * (SIZE + GAP) - GAP, rowsShown * (SIZE + GAP) - GAP
-	local right = scrolling and 32 or 14 -- room for the scroll bar
-	-- at least wide enough for the character drop-down and the search box in the header
-	window:SetSize(math.max(392, 14 + gridW + right), 68 + gridH + 34)
+local scrollBar = CreateFrame("Slider", "MailBankScrollBar", window)
+scrollBar:SetOrientation("VERTICAL")
+scrollBar:EnableMouse(true)
+scrollBar:SetWidth(12)
+scrollBar:SetPoint("TOPRIGHT", window, "TOPRIGHT", -9, -85)
+scrollBar:SetPoint("BOTTOMRIGHT", window, "BOTTOMRIGHT", -9, 72)
+local track = PanelFill(scrollBar, "BACKGROUND", 1, 1, 1, 0.12)
+track:SetWidth(4)
+track:SetPoint("TOP")
+track:SetPoint("BOTTOM")
+scrollBar:SetThumbTexture("Interface\\Buttons\\WHITE8X8")
+local thumb = scrollBar:GetThumbTexture()
+thumb:SetVertexColor(0.58, 0.72, 0.69, 0.92)
+scrollBar:SetMinMaxValues(0, 0)
+scrollBar:Hide()
+scrollBar:SetScript("OnValueChanged", function(_, offset)
+	if scroll:GetVerticalScroll() ~= offset then scroll:SetVerticalScroll(offset) end
+end)
+local function ScrollWheel(_, delta)
+	scrollBar:SetValue(scrollBar:GetValue() - delta * (SIZE + GAP))
+end
+scroll:EnableMouseWheel(true)
+scroll:SetScript("OnMouseWheel", ScrollWheel)
+scrollBar:EnableMouseWheel(true)
+scrollBar:SetScript("OnMouseWheel", ScrollWheel)
+
+-- Section headings and partially filled rows both contribute to the scroll height.
+local function Layout(cols, height)
+	local shown = math.min(math.max(ROWS_MIN * (SIZE + GAP), height),
+		ROWS_MAX * (SIZE + GAP), math.max(110, UIParent:GetHeight() - 170))
+	local scrolling = height > shown
+	local gridW = cols * (SIZE + GAP) - GAP
+	local right = scrolling and 34 or 16
+	window:SetSize(math.max(392, 16 + gridW + right), 85 + shown + 72)
 	scroll:ClearAllPoints()
-	scroll:SetPoint("TOPLEFT", 14, -68)
-	scroll:SetPoint("BOTTOMRIGHT", -right, 34)
-	content:SetSize(gridW, rows * (SIZE + GAP) - GAP)
-	local scrollBar = scroll.ScrollBar or MailBankScrollScrollBar
-	if scrollBar then scrollBar:SetShown(scrolling) end
-	if not scrolling then scroll:SetVerticalScroll(0) end
+	scroll:SetPoint("TOPLEFT", 16, -85)
+	scroll:SetPoint("BOTTOMRIGHT", -right, 72)
+	content:SetSize(math.max(gridW, 392 - 16 - right), math.max(height, shown))
+	local limit = math.max(0, height - shown)
+	local offset = math.min(scroll:GetVerticalScroll(), limit)
+	scrollBar:SetMinMaxValues(0, limit)
+	if scrolling then thumb:SetSize(6, math.max(20, math.floor(shown * shown / height))) end
+	scrollBar:SetValue(offset)
+	scroll:SetVerticalScroll(offset)
+	scrollBar:SetShown(scrolling)
 end
 
--- sits right of the mailbox, or right of the opened letter when one is open.
--- Away from a mailbox it floats: it can be dragged, the place is remembered, Escape closes it.
+-- Dock beside the mailbox until the player chooses a position for that view.
+local draggedPosition
 local function Anchor()
+	if draggedPosition then return end
 	window:ClearAllPoints()
-	tDeleteItem(UISpecialFrames, "MailBankWindow") -- at the mailbox Escape closes the mailbox, and this window with it
-	if not atMailbox then
-		table.insert(UISpecialFrames, "MailBankWindow")
-		local pos = MailBankDB.pos
-		if pos then
-			window:SetPoint(pos[1], UIParent, pos[2], pos[3], pos[4])
-		else
-			window:SetPoint("CENTER", UIParent, "CENTER", 0, 50)
-		end
-		return
+	tDeleteItem(UISpecialFrames, "MailBankWindow")
+	if not atMailbox then table.insert(UISpecialFrames, "MailBankWindow") end
+	local pos = MailBankDB[atMailbox and "mailboxPos" or "pos"]
+	if pos then
+		window:SetPoint(pos[1], UIParent, pos[2], pos[3], pos[4])
+	elseif atMailbox then
+		local left = (OpenMailFrame and OpenMailFrame:IsShown()) and OpenMailFrame or MailFrame
+		window:SetPoint("TOPLEFT", left, "TOPRIGHT", 12, 0)
+	else
+		window:SetPoint("CENTER", UIParent, "CENTER", 0, 50)
 	end
-	local left = (OpenMailFrame and OpenMailFrame:IsShown()) and OpenMailFrame or MailFrame
-	window:SetPoint("TOPLEFT", left, "TOPRIGHT", 12, 0)
 end
 
 window:SetMovable(true)
 window:SetClampedToScreen(true)
-window:RegisterForDrag("LeftButton")
-window:SetScript("OnDragStart", function(self)
-	if not atMailbox then self:StartMoving() end
+local dragHandle = CreateFrame("Frame", "MailBankTitleBar", window)
+dragHandle:SetPoint("TOPLEFT", 4, -3)
+dragHandle:SetPoint("BOTTOMRIGHT", modeButtons.category, "BOTTOMLEFT", -4, -4)
+dragHandle:EnableMouse(true)
+dragHandle:RegisterForDrag("LeftButton")
+dragHandle:SetScript("OnDragStart", function()
+	draggedPosition = atMailbox and "mailboxPos" or "pos"
+	window:StartMoving()
 end)
-window:SetScript("OnDragStop", function(self)
-	self:StopMovingOrSizing()
-	self:SetUserPlaced(false) -- the place is kept here, not by the game (so it still snaps to the mailbox)
-	if atMailbox then return end
-	local point, _, relPoint, x, y = self:GetPoint()
-	MailBankDB.pos = { point, relPoint, x, y }
-end)
+local function FinishDrag()
+	if not draggedPosition then return end
+	window:StopMovingOrSizing()
+	window:SetUserPlaced(false)
+	local x, y = window:GetLeft(), window:GetTop()
+	if x and y then
+		y = y - UIParent:GetTop()
+		x = x - UIParent:GetLeft()
+		MailBankDB[draggedPosition] = { "TOPLEFT", "TOPLEFT", x, y }
+		window:ClearAllPoints()
+		window:SetPoint("TOPLEFT", UIParent, "TOPLEFT", x, y)
+	end
+	draggedPosition = nil
+end
+dragHandle:SetScript("OnDragStop", FinishDrag)
 
 ---------------------------------------------------------------------------
 -- READING THE INBOX
@@ -202,33 +346,46 @@ end)
 -- slots[n] = { mail, attach, itemID, name, link, texture, count, quality,
 --              sender, daysLeft, wasReturned, cod (copper, nil = none), isGM }
 -- While another character is chosen in the drop-down, its remembered items are put there instead.
+local function EligibleMoney(money, cod, isGM)
+	return money and money > 0 and (not cod or cod == 0) and not isGM
+end
+
 local function Scan()
 	wipe(slots)
+	wipe(letters)
+	legacySnapshot = false
 	totalMoney = 0
 	if viewing or not atMailbox then
 		local saved = MailBankDB.chars[viewing or charKey]
-		local age = saved and (time() - saved.time) / 86400 or 0 -- days since it was remembered
+		local age = saved and math.max(0, time() - saved.time) / 86400 or 0
+		for i, letter in ipairs(saved and saved.letters or {}) do
+			letters[i] = { subject = letter.subject, sender = letter.sender, money = letter.money,
+				cod = letter.cod, isGM = letter.isGM, daysLeft = letter.daysLeft and math.max(0, letter.daysLeft - age) }
+		end
+		legacySnapshot = saved and not saved.letters
 		for i, item in ipairs(saved and saved.items or {}) do
 			local slot = {}
 			for k, v in pairs(item) do slot[k] = v end
 			slot.saved = true -- cannot be taken
-			slot.daysLeft = math.max(0, (item.daysLeft or 0) - age)
+			slot.daysLeft = item.daysLeft and math.max(0, item.daysLeft - age)
 			slots[i] = slot
 		end
 		totalMoney = saved and saved.money or 0
 		return
 	end
 	for mail = 1, GetInboxNumItems() do
-		local _, _, sender, _, money, cod, daysLeft, itemCount, _, wasReturned, _, _, isGM = GetInboxHeaderInfo(mail)
+		local _, _, sender, subject, money, cod, daysLeft, itemCount, _, wasReturned, _, _, isGM = GetInboxHeaderInfo(mail)
 		local isCOD = cod and cod > 0
-		if money and money > 0 and not isCOD then totalMoney = totalMoney + money end
+		letters[mail] = { subject = subject, sender = sender, money = money, cod = isCOD and cod or nil,
+			isGM = isGM, daysLeft = daysLeft }
+		if EligibleMoney(money, cod, isGM) then totalMoney = totalMoney + money end
 		if itemCount and itemCount > 0 then
 			for attach = 1, MAX_ATTACH do
 				local name, itemID, texture, count, quality = GetInboxItem(mail, attach)
 				if texture then
 					slots[#slots + 1] = { mail = mail, attach = attach, itemID = itemID, name = name or "",
 						link = GetInboxItemLink(mail, attach), texture = texture, count = count, quality = quality,
-						sender = sender, daysLeft = daysLeft or 0, wasReturned = wasReturned,
+						sender = sender, daysLeft = daysLeft, wasReturned = wasReturned,
 						cod = isCOD and cod or nil, isGM = isGM }
 					-- what tells this stack from the others (its place in the inbox changes when mails above are deleted)
 					local slot = slots[#slots]
@@ -242,12 +399,14 @@ local function Scan()
 	if inboxLoaded and charKey and MailBankDB then
 		local items = {}
 		for i, slot in ipairs(slots) do
-			items[i] = { itemID = slot.itemID, name = slot.name, link = slot.link, texture = slot.texture,
+			items[i] = { mail = slot.mail, itemID = slot.itemID, name = slot.name, link = slot.link, texture = slot.texture,
 				count = slot.count, quality = slot.quality, sender = slot.sender, daysLeft = slot.daysLeft,
 				wasReturned = slot.wasReturned, cod = slot.cod, isGM = slot.isGM, sig = slot.sig }
 		end
 		local saved = MyDetails()
 		saved.time, saved.money, saved.items = time(), totalMoney, items
+		saved.letters = {}
+		for i, letter in ipairs(letters) do saved.letters[i] = letter end
 		MailBankDB.chars[charKey] = saved
 	end
 end
@@ -292,17 +451,113 @@ end
 
 -- every word typed in the search box must be somewhere in the item's text
 local filterWords = {}
-local function Matches(slot)
+local function Matches(slot, letter)
 	if filter == "" then return true end
-	local text = SearchText(slot)
+	local text = slot and SearchText(slot) or ""
+	if letter then text = text .. " " .. ((letter.subject or "") .. " " .. (letter.sender or "")):lower() end
 	for _, word in ipairs(filterWords) do
 		if not text:find(word, 1, true) then return false end
 	end
 	return true
 end
 
--- Puts the grid in order from scratch: the items one after another, no empty places between them.
--- Done when the window opens (and when the inbox changed in a way Sync below cannot follow).
+-- Keep the inbox order in cells for Sync. Sections store indices into cells,
+-- so a resort never changes which mail or attachment a click takes.
+-- Some Classic item records put the original tailoring materials in generic Trade Goods.
+local classicCloth = {
+	[2589] = true, [2592] = true, [4306] = true, [4338] = true, [14047] = true,
+	[14256] = true, [14342] = true, [2996] = true, [2997] = true, [4305] = true,
+	[4339] = true, [14048] = true,
+}
+local weaponGlyph = { [0]=7, [1]=7, [2]=8, [3]=5, [4]=10, [5]=10, [6]=9,
+	[7]=3, [8]=3, [10]=9, [13]=29, [15]=3, [16]=3, [18]=8, [19]=4, [20]=6 }
+local armorGlyph = { INVTYPE_HEAD=28, INVTYPE_FEET=14, INVTYPE_HAND=29, INVTYPE_LEGS=30,
+	INVTYPE_SHIELD=11, INVTYPE_FINGER=15, INVTYPE_NECK=27, INVTYPE_ROBE=13, INVTYPE_CLOAK=13 }
+local materialGlyph = { [4]=1, [5]=0, [6]=18, [7]=17, [8]=19, [9]=16 }
+local classGlyph = { [0]=2, [1]=21, [3]=1, [5]=16, [6]=8, [9]=22, [11]=21, [12]=20, [13]=31 }
+-- Classic quest gems and several generic materials share these inventory textures.
+local knownGlyph = { [134128]=1, [132911]=0, [135327]=3, [135469]=4, [135610]=5,
+	[134830]=2, [132932]=6, [133916]=19, [133849]=17, [134306]=18 }
+local function ItemGroup(slot)
+	if classicCloth[slot.itemID] then return "Cloth", 0 end
+	local key = slot.itemID or slot.link
+	local instant = (C_Item and C_Item.GetItemInfoInstant) or GetItemInfoInstant
+	if key and instant then
+		local _, class, subclass, equip, _, classID, subID = instant(key)
+		local glyph = knownGlyph[slot.texture]
+		if classID == 2 then return "Gear", glyph or weaponGlyph[subID] or 3 end
+		if classID == 4 then return "Gear", glyph or armorGlyph[equip] or 12 end
+		if classID == 7 then
+			if subID == 5 then return "Cloth", 0 end
+			return subclass or class or "Trade goods", glyph or materialGlyph[subID] or 23
+		end
+		if class and class ~= "" then
+			if classID == 0 and subID == 5 then glyph = glyph or 19 end
+			return class, glyph or classGlyph[classID] or 23
+		end
+		if slot.itemID and not missingInfo[slot.itemID] then
+			missingInfo[slot.itemID] = true
+			if C_Item and C_Item.RequestLoadItemDataByID then
+				C_Item.RequestLoadItemDataByID(slot.itemID)
+			end
+		end
+	end
+	return "Other", knownGlyph[slot.texture] or 23
+end
+
+-- Materials, consumables, weapons, armor, then other objects.
+local glyphOrder = {}
+for rank, glyph in ipairs({0, 18, 16, 17, 1, 19, 2, 3, 7, 10, 9, 4, 5, 8, 6,
+	11, 12, 13, 28, 29, 30, 14, 15, 27, 21, 22, 20, 31, 23}) do
+	glyphOrder[glyph] = rank
+end
+
+local function GroupCells()
+	wipe(sections)
+	wipe(slotGlyphs)
+	wipe(mailOrder)
+	wipe(missingInfo)
+	local groups = {}
+	for index = 1, cellCount do
+		local slot = cells[index]
+		if slot then
+			local label, glyph = ItemGroup(slot)
+			slotGlyphs[index] = glyph
+			mailOrder[#mailOrder + 1] = index
+			local group = groups[label]
+			if not group then
+				group = { label = label }
+				groups[label] = group
+				sections[#sections + 1] = group
+			end
+			group[#group + 1] = index
+		end
+	end
+	table.sort(sections, function(a, b)
+		if a.label == b.label then return false end
+		if a.label == "Other" then return false end
+		if b.label == "Other" then return true end
+		return a.label < b.label
+	end)
+	for _, group in ipairs(sections) do
+		table.sort(group, function(a, b)
+			local first, second = cells[a].name or "", cells[b].name or ""
+			if first ~= second then return first < second end
+			return a < b
+		end)
+	end
+	-- Flat mail view sorts across every letter. Preserve inbox indices for pickup.
+	table.sort(mailOrder, function(a, b)
+		if slotGlyphs[a] ~= slotGlyphs[b] then return glyphOrder[slotGlyphs[a]] < glyphOrder[slotGlyphs[b]] end
+		local left, right = cells[a], cells[b]
+		local nameA, nameB = left.name or "", right.name or ""
+		if nameA ~= nameB then return nameA < nameB end
+		local idA, idB = left.itemID or 0, right.itemID or 0
+		if idA ~= idB then return idA < idB end
+		return a < b
+	end)
+end
+
 local function Arrange()
 	wipe(cells)
 	for i, slot in ipairs(slots) do cells[i] = slot end
@@ -311,7 +566,7 @@ local function Arrange()
 	-- 8 wide while 12 rows are enough, then wider (up to 16), then more rows that scroll
 	gridCols = COLS_MIN
 	if n > COLS_MIN * ROWS_MAX then gridCols = math.min(COLS_MAX, math.ceil(n / ROWS_MAX)) end
-	gridRows = math.max(ROWS_MIN, math.ceil(n / gridCols))
+	GroupCells()
 end
 
 -- After the inbox changed while the window is open: every item stays in its place and
@@ -379,8 +634,68 @@ local function MailPending()
 	return C_Mail and C_Mail.IsCommandPending and C_Mail.IsCommandPending()
 end
 
+-- Only count matching, still-funded letters. Inbox indices can change and
+-- auction proceeds can produce several identical headers.
+local function CoinLetters(pendingKey)
+	local target, targetKey, matching = nil, pendingKey, 0
+	for mail = GetInboxNumItems(), 1, -1 do
+		local _, _, sender, subject, money, cod, _, _, _, _, _, _, gm = GetInboxHeaderInfo(mail)
+		if EligibleMoney(money, cod, gm) then
+			local key = (sender or "") .. "\031" .. (subject or "") .. "\031" .. money
+			if not targetKey then target, targetKey = mail, key end
+			if key == targetKey then matching = matching + 1 end
+		end
+	end
+	return target, targetKey, matching
+end
+
+local function StopCoins(message)
+	coinRun = nil
+	coinStatus = message
+	Refresh()
+end
+
+local function CollectNext(run)
+	if coinRun ~= run then return end
+	if not atMailbox or viewing or not window:IsShown() or not inboxLoaded then
+		StopCoins()
+		return
+	end
+	-- Wait for the previous letter's money to disappear before issuing another command.
+	local waiting = MailPending()
+	if not waiting and run.key then
+		local _, _, remaining = CoinLetters(run.key)
+		waiting = remaining >= run.count
+	end
+	if not waiting then
+		local mail, key, count = CoinLetters()
+		if not mail then
+			Scan()
+			Sync()
+			StopCoins("Coins collected")
+			return
+		end
+		run.key, run.count, run.deadline = key, count, GetTime() + 5
+		TakeInboxMoney(mail)
+	elseif GetTime() >= run.deadline then
+		StopCoins("Mailbox busy. Try again.")
+		return
+	end
+	C_Timer.After(0.25, function() CollectNext(run) end)
+end
+
+coins:SetScript("OnClick", function()
+	if coinRun or busy > 0 or takeAll or not atMailbox or viewing or not inboxLoaded
+		or totalMoney <= 0 or not TakeInboxMoney then return end
+	coinStatus = nil
+	coinRun = { deadline = GetTime() + 5 }
+	Refresh()
+	CollectNext(coinRun)
+end)
+
 -- a take is on its way; if the inbox does not update in 3 s, stop waiting
 local function Take(slot)
+	coinStatus = nil
 	if not inboxLoaded then return end -- the inbox has not come from the server yet: places may be wrong
 	-- mails move up when one above is emptied and deleted: make sure this place still holds this item
 	if GetInboxItemLink(slot.mail, slot.attach) ~= slot.link then
@@ -464,7 +779,7 @@ local function OnClick(self, mouseButton)
 		UIErrorsFrame:AddMessage("Cash on delivery: open the mail in the inbox to pay and take it.", 1, 0.5, 0.25)
 		return
 	end
-	if busy > 0 or takeAll or MailPending() then return end
+	if busy > 0 or takeAll or coinRun or MailPending() then return end
 	if mouseButton == "RightButton" then takeAll = slot.itemID end
 	Take(slot)
 end
@@ -483,8 +798,8 @@ local function OnEnter(self)
 	GameTooltip:AddLine(" ")
 	if slot.sender then GameTooltip:AddDoubleLine("From", slot.sender, 0.6, 0.6, 0.6, 1, 1, 1) end
 	local r, g, b = 1, 1, 1
-	if slot.daysLeft < EXPIRY_FRAME_DAYS then r, g, b = 1, 0.25, 0.25 end
-	GameTooltip:AddDoubleLine(slot.wasReturned and "Deleted in" or "Expires in", DaysText(slot.daysLeft), 0.6, 0.6, 0.6, r, g, b)
+	if slot.daysLeft and slot.daysLeft <= EXPIRY_DAYS then r, g, b = 1, 0.25, 0.25 end
+	GameTooltip:AddDoubleLine(slot.wasReturned and "Deleted in" or "Expires in", slot.daysLeft and DaysText(slot.daysLeft) or "Unknown", 0.6, 0.6, 0.6, r, g, b)
 	if slot.isGM then
 		GameTooltip:AddLine("GM mail: open it in the inbox to take this.", 1, 0.5, 0.25, true)
 	elseif slot.cod then
@@ -501,89 +816,238 @@ end
 local function GetButton(i)
 	local b = buttons[i]
 	if b then return b end
-	b = CreateFrame("ItemButton", "MailBankItem" .. i, content) -- the game's bag item button
+	b = CreateFrame("Button", "MailBankItem" .. i, content)
+	b.edge = PanelFill(b, "BACKGROUND", 0.28, 0.33, 0.32)
+	b.edge:SetAllPoints()
+	local face = PanelFill(b, "BORDER", 0.055, 0.071, 0.074)
+	face:SetPoint("TOPLEFT", 1, -1)
+	face:SetPoint("BOTTOMRIGHT", -1, 1)
+	b.icon = b:CreateTexture(nil, "ARTWORK")
+	b.icon:SetPoint("TOPLEFT", 2, -2)
+	b.icon:SetPoint("BOTTOMRIGHT", -2, 2)
+	b.count = b:CreateFontString(nil, "OVERLAY", "NumberFontNormalSmall")
+	b.count:SetPoint("BOTTOMRIGHT", -3, 3)
+	local hover = PanelFill(b, "HIGHLIGHT", 0.65, 0.88, 0.81, 0.15)
+	hover:SetAllPoints()
 	b:RegisterForClicks("LeftButtonUp", "RightButtonUp")
 	b:SetScript("OnClick", OnClick)
 	b:SetScript("OnEnter", OnEnter)
 	b:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
 	-- red frame: the mail expires soon
-	b.expiryFrame = b:CreateTexture(nil, "OVERLAY", nil, 3)
-	b.expiryFrame:SetTexture("Interface\\Common\\WhiteIconFrame")
+	b.expiryFrame = CreateFrame("Frame", nil, b)
 	b.expiryFrame:SetAllPoints()
-	b.expiryFrame:SetVertexColor(1, 0.1, 0.1)
+	for i, edge in ipairs({ {"TOPLEFT", "TOPRIGHT"}, {"BOTTOMLEFT", "BOTTOMRIGHT"},
+		{"TOPLEFT", "BOTTOMLEFT"}, {"TOPRIGHT", "BOTTOMRIGHT"} }) do
+		local strip = PanelFill(b.expiryFrame, "OVERLAY", 1, 0.15, 0.12)
+		strip:SetPoint(edge[1])
+		strip:SetPoint(edge[2])
+		if i <= 2 then
+			strip:SetHeight(2)
+		else
+			strip:SetWidth(2)
+		end
+	end
 	b.expiryFrame:Hide()
-	-- countdown: it expires very soon
-	b.expiry = b:CreateFontString(nil, "OVERLAY", "NumberFontNormalSmall")
+	b.expiry = b.expiryFrame:CreateFontString(nil, "OVERLAY", "NumberFontNormalSmall")
 	b.expiry:SetPoint("TOPLEFT", 2, -2)
 	b.expiry:SetTextColor(1, 0.25, 0.25)
-	-- dark cover for items that do not match the search (the bag buttons have one; else make it)
-	if not b.searchOverlay then
-		b.searchOverlay = b:CreateTexture(nil, "OVERLAY", nil, 4)
-		b.searchOverlay:SetAllPoints()
-		b.searchOverlay:SetColorTexture(0, 0, 0, 0.8)
-	end
+	b.searchOverlay = b:CreateTexture(nil, "OVERLAY", nil, 4)
+	b.searchOverlay:SetAllPoints()
+	b.searchOverlay:SetColorTexture(0, 0, 0, 0.70)
 	b.searchOverlay:Hide()
 	buttons[i] = b
 	return b
 end
 
+local function GroupHeading(index)
+	if headings[index] then return headings[index] end
+	local h = Control("MailBankHeading" .. index, content, "")
+	h.fill:SetColorTexture(1, 1, 1, 0.06)
+	h.label:ClearAllPoints()
+	h.label:SetPoint("TOPLEFT", 19, -4)
+	h.label:SetPoint("TOPRIGHT", -6, -4)
+	h.label:SetHeight(15)
+	h.label:SetJustifyH("LEFT")
+	h.label:SetWordWrap(false)
+	h.mark = h:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	h.mark:SetPoint("TOPLEFT", 5, -4)
+	h:SetScript("OnClick", function(self)
+		if not self.category then return end
+		local folded = MailBankDB.collapsed
+		folded[self.category] = not folded[self.category] or nil
+		Refresh()
+	end)
+	headings[index] = h
+	return h
+end
+
+local function DrawStack(number, index, position, y, matches)
+	local slot = cells[index]
+	local b = GetButton(number)
+	local col, row = (position - 1) % gridCols, math.floor((position - 1) / gridCols)
+	b:SetSize(SIZE, SIZE)
+	b:ClearAllPoints()
+	b:SetPoint("TOPLEFT", col * (SIZE + GAP), -y - row * (SIZE + GAP))
+	b.slot = slot
+	local texture = slot.texture
+	if not texture and slot.itemID and C_Item and C_Item.GetItemIconByID then
+		texture = C_Item.GetItemIconByID(slot.itemID)
+	end
+	b.icon:SetTexture(texture or 134400)
+	b.icon:SetTexCoord(0.0625, 0.9375, 0.0625, 0.9375)
+	b.icon:SetDesaturated(not not (slot.cod or slot.isGM))
+	b.count:SetText((slot.count or 0) > 1 and slot.count or "")
+	local quality = ITEM_QUALITY_COLORS and ITEM_QUALITY_COLORS[slot.quality]
+	if quality and slot.quality ~= 1 then
+		b.edge:SetColorTexture(quality.r, quality.g, quality.b, 0.85)
+	else
+		b.edge:SetColorTexture(0.28, 0.33, 0.32, 1)
+	end
+	local urgent = slot.daysLeft and slot.daysLeft <= EXPIRY_DAYS
+	b.expiry:SetText(urgent and DaysText(slot.daysLeft) or "")
+	b.expiryFrame:SetShown(not not urgent)
+	b.searchOverlay:SetShown(not matches)
+	b:Show()
+end
+
+local function RenderMail()
+	local occupied = {}
+	local used = 0
+	for _, index in ipairs(mailOrder) do
+		local slot = cells[index]
+		if slot then
+			if slot.mail then occupied[slot.mail] = true end
+			if Matches(slot, letters[slot.mail]) then
+				used = used + 1
+				DrawStack(used, index, used, 0, true)
+			end
+		end
+	end
+	local y = math.ceil(used / gridCols) * (SIZE + GAP)
+	local titles = 0
+	for i, letter in ipairs(letters) do
+		if not occupied[i] and Matches(nil, letter) then
+			titles = titles + 1
+			local h = GroupHeading(titles)
+			local parts = { "Mail " .. i }
+			if letter.cod then
+				parts[#parts + 1] = "C.O.D. " .. MoneyText(letter.cod)
+			elseif (letter.money or 0) > 0 then
+				parts[#parts + 1] = MoneyText(letter.money)
+			end
+			if letter.isGM then parts[#parts + 1] = "GM mail" end
+			if letter.daysLeft and letter.daysLeft <= EXPIRY_DAYS then
+				parts[#parts + 1] = "|cffff655d" .. DaysText(letter.daysLeft) .. " left|r"
+			end
+			h.category = nil
+			h:EnableMouse(false)
+			h.mark:SetText("")
+			h.label:SetText(table.concat(parts, "   "))
+			h:ClearAllPoints()
+			h:SetPoint("TOPLEFT", 0, -y)
+			h:SetPoint("TOPRIGHT", 0, -y)
+			h:SetHeight(22)
+			h:Show()
+			y = y + 26
+		end
+	end
+	return y, used, titles, used
+end
+
+local empty = content:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
+empty:SetPoint("CENTER")
+empty:SetTextColor(0.70, 0.76, 0.75)
+
 function Refresh()
 	if not window:IsShown() then return end
-
-	-- the grid as it was last put in order (see Arrange)
 	local n = #slots
-	local cols, rows = gridCols, gridRows
-	Layout(cols, rows, math.min(rows, ROWS_MAX))
-
-	local matching = 0
-	for i = 1, rows * cols do
-		local b = GetButton(i)
-		local slot = cells[i] or nil
-		local col, row = (i - 1) % cols, math.floor((i - 1) / cols)
-		b:SetSize(SIZE, SIZE)
-		b:ClearAllPoints()
-		b:SetPoint("TOPLEFT", col * (SIZE + GAP), -row * (SIZE + GAP))
-		b.slot = slot
-		if slot then
-			local matches = Matches(slot)
-			if matches then matching = matching + 1 end
-			SetItemButtonTexture(b, slot.texture)
-			SetItemButtonCount(b, slot.count)
-			SetItemButtonQuality(b, slot.quality, slot.link or slot.itemID)
-			SetItemButtonDesaturated(b, slot.cod ~= nil or slot.isGM) -- cannot be taken here
-			b.expiry:SetText(slot.daysLeft < EXPIRY_TEXT_DAYS and DaysText(slot.daysLeft) or "")
-			b.expiryFrame:SetShown(slot.daysLeft < EXPIRY_FRAME_DAYS)
-			b.searchOverlay:SetShown(not matches) -- stays in place, only dimmed
-		else
-			-- empty slot: the game's bag slot background (as in Baganator)
-			if not (b.icon and b.icon:SetAtlas("bags-item-slot64")) then
-				SetItemButtonTexture(b, "Interface\\PaperDoll\\UI-Backpack-EmptySlot")
-			end
-			SetItemButtonCount(b, 0)
-			SetItemButtonQuality(b, nil)
-			SetItemButtonDesaturated(b, false)
-			b.expiry:SetText("")
-			b.expiryFrame:Hide()
-			b.searchOverlay:Hide()
-		end
-		b:Show()
+	local mailView = MailBankDB.viewMode == "mail"
+	for mode, b in pairs(modeButtons) do
+		local active = mode == (mailView and "mail" or "category")
+		b.fill:SetColorTexture(0.46, 0.72, 0.67, active and 0.33 or 0.07)
+		b.label:SetTextColor(active and 1 or 0.72, active and 1 or 0.75, active and 1 or 0.74)
 	end
-	for i = rows * cols + 1, #buttons do
+	local y, used, titles, matching = 0, 0, 0, 0
+	if mailView then
+		y, used, titles, matching = RenderMail()
+	else
+		for _, group in ipairs(sections) do
+			local live, hits, urgent = 0, 0, 0
+			local matched = {}
+			for _, index in ipairs(group) do
+				local slot = cells[index]
+				if slot then
+					live = live + 1
+					matched[index] = Matches(slot)
+					if matched[index] then hits = hits + 1 end
+					if slot.daysLeft and slot.daysLeft <= EXPIRY_DAYS then urgent = urgent + 1 end
+				end
+			end
+			matching = matching + hits
+			if live > 0 then
+				titles = titles + 1
+				local h = GroupHeading(titles)
+				local collapsed = MailBankDB.collapsed[group.label]
+				local quantity = (filter ~= "" and hits .. "/" or "") .. live
+				local label = group.label .. "  |cffafbab6" .. quantity .. "|r"
+				if urgent > 0 then label = label .. "   |cffff766b" .. urgent .. " expiring|r" end
+				h.category = group.label
+				h:EnableMouse(true)
+				h.label:SetText(label)
+				h.mark:SetText(collapsed and "+" or "-")
+				h:ClearAllPoints()
+				h:SetPoint("TOPLEFT", 0, -y)
+				h:SetPoint("TOPRIGHT", 0, -y)
+				h:SetHeight(22)
+				h:Show()
+				y = y + 25
+				if not collapsed then
+					for position, index in ipairs(group) do
+						if cells[index] then
+							used = used + 1
+							DrawStack(used, index, position, y, matched[index])
+						end
+					end
+					y = y + math.ceil(#group / gridCols) * (SIZE + GAP)
+				end
+				y = y + 4
+			end
+		end
+	end
+	for i = used + 1, #buttons do
 		buttons[i].slot = nil
 		buttons[i]:Hide()
 	end
-
-	countText:SetText((filter == "") and (n .. " items") or (matching .. " / " .. n .. " items"))
+	for i = titles + 1, #headings do
+		headings[i]:Hide()
+	end
+	Layout(gridCols, y)
 	local saved = (viewing or not atMailbox) and MailBankDB.chars[viewing or charKey]
+	local message
+	if not atMailbox and not saved then message = "Open this character's mailbox once to save its inbox."
+	elseif atMailbox and not viewing and not inboxLoaded then message = "Loading inbox..."
+	elseif mailView and filter ~= "" and (n > 0 or #letters > 0) then message = "No matching mail"
+	elseif mailView and legacySnapshot then message = "Visit this character's mailbox to refresh the saved mail."
+	else message = mailView and "No mail" or "No item attachments" end
+	empty:SetText(message)
+	empty:SetShown(titles == 0 and used == 0)
+
+	local countLabel = n == 1 and " stack" or " stacks"
+	countText:SetText((filter == "" and "" or matching .. " / ") .. n .. countLabel)
+	if totalMoney > 0 and coinStatus == "Coins collected" then coinStatus = nil end
 	if saved then
 		statusText:SetText("as of " .. AgeText(time() - saved.time) .. " ago, view only")
 	elseif viewing then
-		statusText:SetText("not remembered yet - open a mailbox with this character")
+		statusText:SetText("No saved inbox")
 	else
-		statusText:SetText(takeAll and "Taking..." or "")
+		statusText:SetText(coinRun and "Collecting coins..." or takeAll and "Taking items..." or coinStatus or "")
 	end
-	moneyText:SetText(totalMoney > 0 and MoneyText(totalMoney) or "")
+	moneyText:SetText(MoneyText(totalMoney))
+	local canCollect = atMailbox and inboxLoaded and not viewing and totalMoney > 0
+		and not coinRun and not takeAll and busy == 0 and TakeInboxMoney ~= nil
+	coins:SetEnabled(not not canCollect)
+	coins:SetAlpha(canCollect and 1 or 0.48)
 
 	if GameTooltip:IsShown() then
 		local owner = GameTooltip:GetOwner()
@@ -592,7 +1056,10 @@ function Refresh()
 end
 
 search:HookScript("OnTextChanged", function(self)
-	filter = strtrim(self:GetText() or ""):lower()
+	local value = self:GetText() or ""
+	hint:SetShown(value == "")
+	clear:SetShown(value ~= "")
+	filter = strtrim(value):lower()
 	wipe(filterWords)
 	for word in filter:gmatch("%S+") do filterWords[#filterWords + 1] = word end
 	Refresh()
@@ -600,42 +1067,117 @@ end)
 
 -- shows the inbox of the chosen character: your own (live) or a remembered one
 local function View(name)
+	coinRun, coinStatus = nil, nil
 	viewing = (name ~= charKey) and name or nil
 	takeAll = nil
-	UIDropDownMenu_SetText(charDropDown, CharLabel(name))
+	charDropDown.label:SetText(CharLabel(name))
 	Scan()
 	Arrange()
 	Refresh()
 end
 
-UIDropDownMenu_Initialize(charDropDown, function()
-	if not MailBankDB or not charKey then return end -- the game calls this once right away, before our settings are loaded
-	local names = {}
+local picker = CreateFrame("Frame", "MailBankCharacterMenu", window)
+picker:Hide()
+picker:SetFrameStrata("FULLSCREEN_DIALOG")
+picker:SetPoint("TOPLEFT", charDropDown, "BOTTOMLEFT", 0, -2)
+picker:SetWidth(240)
+picker:EnableMouse(true)
+picker:EnableMouseWheel(true)
+PanelFill(picker, "BACKGROUND", 0.015, 0.015, 0.015, 0.95):SetAllPoints()
+local choices, names, first = {}, {}, 1
+local PAGE = 8
+local previous = Control(nil, picker, "Previous")
+local nextPage = Control(nil, picker, "Next")
+previous:SetSize(96, 21)
+nextPage:SetSize(96, 21)
+previous:SetPoint("BOTTOMLEFT", 4, 3)
+nextPage:SetPoint("BOTTOMRIGHT", -4, 3)
+
+local function DrawPicker()
+	local visible = math.min(PAGE, #names - first + 1)
+	for i = 1, visible do
+		local row = choices[i]
+		if not row then
+			row = Control("MailBankCharacterChoice" .. i, picker, "")
+			row:SetPoint("TOPLEFT", 4, -4 - (i - 1) * 24)
+			row:SetPoint("TOPRIGHT", -4, -4 - (i - 1) * 24)
+			row:SetHeight(23)
+			row.label:ClearAllPoints()
+			row.label:SetPoint("LEFT", 7, 0)
+			row.label:SetPoint("RIGHT", -7, 0)
+			row.label:SetJustifyH("LEFT")
+			row.label:SetWordWrap(false)
+			row:SetScript("OnClick", function(self)
+				picker:Hide()
+				View(self.character)
+			end)
+			choices[i] = row
+		end
+		row.character = names[first + i - 1]
+		row.label:SetText(CharLabel(row.character, true))
+		local selected = row.character == (viewing or charKey)
+		row.fill:SetColorTexture(0.4, 0.7, 0.6, selected and 0.27 or 0)
+		row:Show()
+	end
+	for i = visible + 1, #choices do choices[i]:Hide() end
+	local pages = #names > PAGE
+	picker:SetHeight(8 + visible * 24 + (pages and 25 or 0))
+	previous:SetShown(pages)
+	nextPage:SetShown(pages)
+	previous:SetEnabled(first > 1)
+	nextPage:SetEnabled(first + PAGE <= #names)
+end
+
+local function ChangePage(direction)
+	first = math.max(1, math.min(1 + math.floor((#names - 1) / PAGE) * PAGE, first + direction * PAGE))
+	DrawPicker()
+end
+previous:SetScript("OnClick", function() ChangePage(-1) end)
+nextPage:SetScript("OnClick", function() ChangePage(1) end)
+picker:SetScript("OnMouseWheel", function(_, delta) ChangePage(delta > 0 and -1 or 1) end)
+picker:SetScript("OnShow", function(self) self:RegisterEvent("GLOBAL_MOUSE_DOWN") end)
+picker:SetScript("OnHide", function(self) self:UnregisterEvent("GLOBAL_MOUSE_DOWN") end)
+picker:SetScript("OnEvent", function(self)
+	if not self:IsMouseOver() and not charDropDown:IsMouseOver() then self:Hide() end
+end)
+charDropDown:SetScript("OnClick", function()
+	if picker:IsShown() then picker:Hide(); return end
+	wipe(names)
 	for name in pairs(MailBankDB.chars) do
 		if name ~= charKey then names[#names + 1] = name end
 	end
 	table.sort(names)
 	table.insert(names, 1, charKey)
-	for _, name in ipairs(names) do
-		local info = UIDropDownMenu_CreateInfo()
-		local saved = MailBankDB.chars[name]
-		info.text = CharLabel(name, true) .. (name == charKey and "  (this one)" or ("  |cff808080" .. #saved.items .. " items|r"))
-		info.checked = (name == (viewing or charKey))
-		info.func = function() View(name) end
-		UIDropDownMenu_AddButton(info)
+	first = 1
+	for i, name in ipairs(names) do
+		if name == viewing then first = 1 + math.floor((i - 1) / PAGE) * PAGE end
 	end
+	DrawPicker()
+	picker:Show()
 end)
+
+for mode, b in pairs(modeButtons) do
+	b:SetScript("OnClick", function()
+		MailBankDB.viewMode = mode
+		picker:Hide()
+		scrollBar:SetValue(0)
+		Refresh()
+	end)
+end
 
 window:SetScript("OnShow", function()
 	Anchor()
 	viewing = nil -- always starts on your own inbox
-	UIDropDownMenu_SetText(charDropDown, charKey and CharLabel(charKey) or "")
+	charDropDown.label:SetText(charKey and CharLabel(charKey) or "")
 	Scan()
 	Arrange() -- opening the window puts the items in order
 	Refresh()
 end)
 window:SetScript("OnHide", function()
-	takeAll = nil
+	FinishDrag()
+	picker:Hide()
+	search:ClearFocus()
+	coinRun, coinStatus, takeAll = nil, nil, nil
 end)
 
 -- shows / hides the window (the tab, the Baganator button and /mailbank)
@@ -659,7 +1201,7 @@ local function MakeBaganatorButton()
 	bagButton.Icon = bagButton:CreateTexture(nil, "ARTWORK")
 	bagButton.Icon:SetSize(18, 18)
 	bagButton.Icon:SetPoint("CENTER")
-	bagButton.Icon:SetTexture("Interface\\Minimap\\Tracking\\Mailbox") -- the envelope of the minimap's mailbox tracking
+	Glyph(bagButton.Icon, 24)
 	bagButton:SetScript("OnClick", Toggle)
 	-- Baganator moves the button into its window; keep it above the window's border like its own buttons
 	hooksecurefunc(bagButton, "SetParent", function(self) self:SetFrameLevel(700) end)
@@ -689,13 +1231,27 @@ end
 local tab
 local function MakeTab()
 	if tab or not MailFrame or not MailFrameTab2 then return end
-	tab = CreateFrame("Button", "MailBankTab", MailFrame, "FriendsFrameTabTemplate")
-	tab:SetPoint("LEFT", MailFrameTab2, "RIGHT", 4, 0) -- same gap as between Inbox and Send Mail
-	-- the template adds the tab to MailFrame.Tabs; take it out so the mailbox's own tab code leaves it alone
-	if MailFrame.Tabs then tDeleteItem(MailFrame.Tabs, tab) end
-	tab:SetText("Mail Bank")
-	if PanelTemplates_TabResize then PanelTemplates_TabResize(tab, 0) end
-	if PanelTemplates_DeselectTab then PanelTemplates_DeselectTab(tab) end -- normal (not selected) look
+	tab = Control("MailBankTab", MailFrame, "Mail Bank")
+	tab:SetSize(88, 25)
+	tab:SetPoint("LEFT", MailFrameTab2, "RIGHT", 4, 0)
+	local icon = ControlGlyph(tab, 24, 15)
+	icon:ClearAllPoints()
+	icon:SetPoint("LEFT", 7, 0)
+	tab.label:ClearAllPoints()
+	tab.label:SetPoint("LEFT", icon, "RIGHT", 5, 0)
+	local indicator = PanelFill(tab, "ARTWORK", 0.36, 0.74, 0.66)
+	indicator:SetPoint("TOPLEFT")
+	indicator:SetPoint("TOPRIGHT")
+	indicator:SetHeight(2)
+	local function UpdateTab()
+		local selected = atMailbox and window:IsShown()
+		indicator:SetShown(selected)
+		tab.fill:SetColorTexture(0.04, 0.10, 0.09, selected and 0.94 or 0.78)
+		tab.label:SetTextColor(selected and 0.8 or 0.88, selected and 0.97 or 0.88, selected and 0.89 or 0.88)
+	end
+	window:HookScript("OnShow", UpdateTab)
+	window:HookScript("OnHide", UpdateTab)
+	UpdateTab()
 	tab:SetScript("OnClick", Toggle)
 	MailFrame:HookScript("OnHide", function()
 		atMailbox = false -- the game does not always send MAIL_CLOSED when the mailbox closes
@@ -716,6 +1272,7 @@ events:RegisterEvent("MAIL_SHOW")
 events:RegisterEvent("MAIL_CLOSED")
 events:RegisterEvent("MAIL_INBOX_UPDATE")
 events:RegisterEvent("MAIL_FAILED")
+events:RegisterEvent("GET_ITEM_INFO_RECEIVED")
 events:RegisterEvent("UI_ERROR_MESSAGE")
 -- error messages that mean a take failed (the texts of the game, in its language)
 local TAKE_ERRORS = {}
@@ -745,13 +1302,19 @@ events:SetScript("OnEvent", function(self, event, arg1, ...)
 				local old = name .. "-" .. realm
 				if old ~= charKey then MailBankDB.chars[old] = nil end
 			end
+			MailBankDB.collapsed = MailBankDB.collapsed or {}
 			SIZE = MailBankDB.size or DEFAULT_SIZE
 			MakeBaganatorButton() -- Baganator is loaded before this addon (OptionalDeps in the .toc)
 		end
 		MakeTab() -- the mailbox may load before or after this addon
 		return
 	end
-	if event == "MAIL_SHOW" then
+	if event == "GET_ITEM_INFO_RECEIVED" then
+		if window:IsShown() and missingInfo[arg1] and (...) then
+			GroupCells()
+			Refresh()
+		end
+	elseif event == "MAIL_SHOW" then
 		MakeTab()
 		busy, takeAll = 0, nil
 		inboxLoaded = false
@@ -762,6 +1325,7 @@ events:SetScript("OnEvent", function(self, event, arg1, ...)
 		atMailbox = false
 		window:Hide()
 	elseif event == "MAIL_INBOX_UPDATE" then
+		if not atMailbox then return end
 		busy = 0
 		inboxLoaded = true
 		-- read your own inbox (this also remembers it), even when the window is closed or shows another character
@@ -777,6 +1341,7 @@ events:SetScript("OnEvent", function(self, event, arg1, ...)
 	elseif event == "MAIL_FAILED" or (event == "UI_ERROR_MESSAGE" and busy > 0 and TAKE_ERRORS[(...)]) then
 		-- bags full, item unique, ... : stop taking (other error messages of the game are left alone;
 		-- UI_ERROR_MESSAGE gives the error type first, its text second)
+		if coinRun then StopCoins("Collection stopped. Try again.") end
 		if takeAll or busy > 0 then
 			busy, takeAll = 0, nil
 			Reread(true)
