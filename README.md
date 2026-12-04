@@ -1,5 +1,9 @@
 # Mail Bank (WoW Forever)
 
+## Development has ended here. This addon moved to [petynkaddons-forever](https://github.com/kopfik/petynkaddons-forever).
+
+**This repository is no longer updated. Download the current version from https://github.com/kopfik/petynkaddons-forever**
+
 **All items from your mailbox in one window, like one big bag.**
 
 Mail Bank is a World of Warcraft addon for the Forever client. When you open a mailbox, a window opens next to it with every item attached to every mail in your inbox, in one grid, like a bag. A click takes the item. No more opening mails one by one to find the one with the cloth in it.
